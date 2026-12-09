@@ -79,3 +79,41 @@ def test_known_fraud_pattern_is_high_risk():
 
 def test_clean_transaction_is_low_risk():
     assert label_risk(score_transaction(clean_transaction())) == "low"
+
+
+def test_label_risk_boundaries():
+    # Scores exactly on a cut-off belong to the higher label.
+    assert label_risk(0) == "low"
+    assert label_risk(29) == "low"
+    assert label_risk(30) == "medium"
+    assert label_risk(59) == "medium"
+    assert label_risk(60) == "high"
+    assert label_risk(100) == "high"
+
+
+def test_rule_thresholds_start_exactly_at_cut_off():
+    base = score_transaction(clean_transaction())
+    assert score_transaction(clean_transaction(device_risk_score=69)) == base + 10
+    assert score_transaction(clean_transaction(device_risk_score=70)) == base + 25
+    assert score_transaction(clean_transaction(amount_usd=999.99)) == base + 10
+    assert score_transaction(clean_transaction(amount_usd=1000)) == base + 25
+    assert score_transaction(clean_transaction(velocity_24h=5)) == base + 5
+    assert score_transaction(clean_transaction(velocity_24h=6)) == base + 20
+    assert score_transaction(clean_transaction(failed_logins_24h=4)) == base + 10
+    assert score_transaction(clean_transaction(failed_logins_24h=5)) == base + 20
+
+
+def test_failed_logins_add_risk():
+    assert score_transaction(clean_transaction(failed_logins_24h=6)) > score_transaction(clean_transaction())
+
+
+def test_score_is_capped_at_100():
+    worst_case = {
+        "device_risk_score": 99,
+        "is_international": 1,
+        "amount_usd": 5000,
+        "velocity_24h": 20,
+        "failed_logins_24h": 20,
+        "prior_chargebacks": 5,
+    }
+    assert score_transaction(worst_case) == 100
