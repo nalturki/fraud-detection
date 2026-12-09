@@ -23,6 +23,11 @@ def small_scored():
     )
 
 
+def chargeback_file(rows):
+    """Build a chargebacks table from (transaction_id, loss_amount_usd) pairs."""
+    return pd.DataFrame(rows, columns=["transaction_id", "loss_amount_usd"])
+
+
 def summary_row(summary, label):
     return summary.set_index("risk_label").loc[label]
 
@@ -31,7 +36,7 @@ def summary_row(summary, label):
 
 
 def test_summary_counts_amounts_and_rates(small_scored):
-    chargebacks = pd.DataFrame({"transaction_id": [1, 3]})
+    chargebacks = chargeback_file([(1, 100.0), (3, 50.0)])
     summary = summarize_results(small_scored, chargebacks)
 
     high = summary_row(summary, "high")
@@ -40,34 +45,57 @@ def test_summary_counts_amounts_and_rates(small_scored):
     assert high["avg_amount_usd"] == pytest.approx(200.0)
     assert high["chargebacks"] == 1
     assert high["chargeback_rate"] == pytest.approx(0.5)
+    assert high["fraud_loss_usd"] == pytest.approx(100.0)
 
     low = summary_row(summary, "low")
     assert low["chargebacks"] == 1
     assert low["chargeback_rate"] == pytest.approx(1.0)
+    assert low["fraud_loss_usd"] == pytest.approx(50.0)
 
     medium = summary_row(summary, "medium")
     assert medium["chargebacks"] == 0
     assert medium["chargeback_rate"] == pytest.approx(0.0)
+    assert medium["fraud_loss_usd"] == pytest.approx(0.0)
 
 
 def test_duplicate_chargeback_records_count_once(small_scored):
-    # Two chargeback records for the same transaction are still one fraud case.
-    chargebacks = pd.DataFrame({"transaction_id": [1, 1]})
+    # Two partial chargebacks on the same transaction are one fraud case,
+    # and their losses add up.
+    chargebacks = chargeback_file([(1, 60.0), (1, 40.0)])
     high = summary_row(summarize_results(small_scored, chargebacks), "high")
     assert high["chargebacks"] == 1
     assert high["chargeback_rate"] == pytest.approx(0.5)
+    assert high["fraud_loss_usd"] == pytest.approx(100.0)
 
 
 def test_chargebacks_for_unknown_transactions_are_ignored(small_scored):
-    chargebacks = pd.DataFrame({"transaction_id": [99]})
+    chargebacks = chargeback_file([(99, 500.0)])
     summary = summarize_results(small_scored, chargebacks)
     assert summary["chargebacks"].sum() == 0
+    assert summary["fraud_loss_usd"].sum() == 0
 
 
 def test_no_chargebacks_gives_zero_rates(small_scored):
-    summary = summarize_results(small_scored, pd.DataFrame({"transaction_id": []}))
+    summary = summarize_results(small_scored, chargeback_file([]))
     assert (summary["chargebacks"] == 0).all()
     assert (summary["chargeback_rate"] == 0).all()
+    assert (summary["fraud_loss_usd"] == 0).all()
+
+
+def test_summary_lists_risk_levels_from_highest_to_lowest(small_scored):
+    summary = summarize_results(small_scored, chargeback_file([]))
+    assert summary["risk_label"].tolist() == ["high", "medium", "low"]
+
+
+def test_empty_risk_level_shows_zeros_instead_of_disappearing(small_scored):
+    no_high = small_scored[small_scored["risk_label"] != "high"]
+    summary = summarize_results(no_high, chargeback_file([(3, 50.0)]))
+
+    assert summary["risk_label"].tolist() == ["high", "medium", "low"]
+    high = summary_row(summary, "high")
+    for column in ["transactions", "total_amount_usd", "avg_amount_usd", "chargebacks", "chargeback_rate", "fraud_loss_usd"]:
+        assert high[column] == 0, column
+    assert summary.notna().all().all()
 
 
 # --- Real data: the summary must reconcile with the input files -----------
@@ -115,6 +143,11 @@ def test_summary_rates_are_consistent(real_data):
     assert summary["chargeback_rate"].tolist() == pytest.approx(expected.tolist())
 
 
+def test_summary_fraud_loss_matches_input(real_data):
+    _, chargebacks, _, summary = real_data
+    assert summary["fraud_loss_usd"].sum() == pytest.approx(chargebacks["loss_amount_usd"].sum())
+
+
 def test_average_amount_is_total_divided_by_count(real_data):
     _, _, _, summary = real_data
     expected = summary["total_amount_usd"] / summary["transactions"]
@@ -134,3 +167,10 @@ def test_no_legitimate_transaction_is_flagged_high(real_data):
     _, chargebacks, scored, _ = real_data
     legit = scored[~scored["transaction_id"].isin(chargebacks["transaction_id"])]
     assert (legit["risk_label"] != "high").all()
+
+
+def test_flagged_levels_capture_all_fraud_losses(real_data):
+    # Every dollar of confirmed fraud loss sits in a level that gets reviewed.
+    _, chargebacks, _, summary = real_data
+    flagged_loss = summary.loc[summary["risk_label"].isin(["high", "medium"]), "fraud_loss_usd"].sum()
+    assert flagged_loss == pytest.approx(chargebacks["loss_amount_usd"].sum())

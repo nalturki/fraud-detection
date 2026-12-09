@@ -33,10 +33,14 @@ def test_chargeback_flag_agrees_with_chargeback_file(inputs):
     assert flagged == set(chargebacks["transaction_id"])
 
 
-def test_amounts_are_positive_and_losses_do_not_exceed_amount(inputs):
+def test_amounts_are_positive_and_total_loss_does_not_exceed_amount(inputs):
     _, transactions, chargebacks = inputs
     assert (transactions["amount_usd"] > 0).all()
-    merged = chargebacks.merge(transactions[["transaction_id", "amount_usd"]], on="transaction_id")
+    # Losses are added up per transaction, so check the total, not each record:
+    # this also catches the same chargeback being recorded twice.
+    loss_per_transaction = chargebacks.groupby("transaction_id", as_index=False)["loss_amount_usd"].sum()
+    merged = loss_per_transaction.merge(transactions[["transaction_id", "amount_usd"]], on="transaction_id")
+    assert (merged["loss_amount_usd"] > 0).all()
     assert (merged["loss_amount_usd"] <= merged["amount_usd"]).all()
 
 
